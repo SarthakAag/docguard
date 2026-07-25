@@ -3,7 +3,9 @@ Converts MIDV-500 (https://github.com/fcakyon/midv500) into the flat
 annotations.jsonl format expected by src/model/lora_train.py.
 
 MIDV-500 ships per-document-type folders with ground-truth quad coordinates and
-ICAO/MRZ-style field annotations in per-frame JSON. This normalizes that into:
+ICAO/MRZ-style field annotations in per-frame JSON, nested under per-capture-
+condition subfolders (CA, CS, HA, HS, KA, KS, PA, PS, TA, TS). This normalizes
+that into:
     {"image_path": "...", "fields": {"full_name": ..., "date_of_birth": ..., ...}}
 
 Run once after downloading MIDV-500:
@@ -13,7 +15,7 @@ import argparse
 import json
 import os
 
-from src.model.lora_train import FIELD_SCHEMA
+from src.schema import FIELD_SCHEMA
 
 # MIDV-500 field names -> our schema. Extend as you inspect the actual annotation
 # format for each of the 50 document types (they aren't perfectly uniform).
@@ -46,6 +48,7 @@ def main():
     out_path = os.path.join(args.out, "annotations.jsonl")
 
     count = 0
+    skipped_no_image = 0
     with open(out_path, "w") as out_f:
         for doc_type in sorted(os.listdir(args.midv_root)):
             doc_dir = os.path.join(args.midv_root, doc_type)
@@ -53,17 +56,35 @@ def main():
             img_dir = os.path.join(doc_dir, "images")
             if not (os.path.isdir(ann_dir) and os.path.isdir(img_dir)):
                 continue
-            for ann_file in sorted(os.listdir(ann_dir)):
-                with open(os.path.join(ann_dir, ann_file)) as f:
-                    raw = json.load(f)
-                image_path = os.path.join(img_dir, ann_file.replace(".json", ".jpg"))
-                if not os.path.exists(image_path):
-                    continue
-                record = normalize_record(raw, image_path)
-                out_f.write(json.dumps(record) + "\n")
-                count += 1
+
+            for root, _, files in os.walk(ann_dir):
+                for ann_file in sorted(files):
+                    if not ann_file.endswith(".json"):
+                        continue
+                    ann_path = os.path.join(root, ann_file)
+                    rel_path = os.path.relpath(ann_path, ann_dir)
+
+                    with open(ann_path) as f:
+                        raw = json.load(f)
+
+                    image_path = None
+                    for ext in (".tif", ".jpg", ".jpeg", ".png"):
+                        candidate = os.path.join(img_dir, rel_path.replace(".json", ext))
+                        if os.path.exists(candidate):
+                            image_path = candidate
+                            break
+
+                    if image_path is None:
+                        skipped_no_image += 1
+                        continue
+
+                    record = normalize_record(raw, image_path)
+                    out_f.write(json.dumps(record) + "\n")
+                    count += 1
 
     print(f"Wrote {count} records to {out_path}")
+    if skipped_no_image:
+        print(f"Skipped {skipped_no_image} annotations with no matching image file")
 
 
 if __name__ == "__main__":

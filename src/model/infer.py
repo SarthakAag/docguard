@@ -10,7 +10,8 @@ import torch
 from peft import PeftModel
 from transformers import AutoProcessor, Qwen2VLForConditionalGeneration
 
-from src.model.lora_train import MODEL_ID, build_prompt, FIELD_SCHEMA
+from src.model.lora_train import MODEL_ID
+from src.schema import FIELD_SCHEMA, build_prompt
 
 
 class DocFieldExtractor:

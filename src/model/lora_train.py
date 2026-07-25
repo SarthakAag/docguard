@@ -26,21 +26,9 @@ from transformers import (
     TrainingArguments,
 )
 
+from src.schema import FIELD_SCHEMA, build_prompt
+
 MODEL_ID = "Qwen/Qwen2-VL-2B-Instruct"
-
-# Field schema we're extracting -- extend per document type. Keeping this explicit
-# (rather than free-form) is what makes downstream evaluation and fraud-scoring possible.
-FIELD_SCHEMA = ["full_name", "date_of_birth", "document_number", "expiry_date",
-                 "issuing_country", "address"]
-
-
-def build_prompt(fields_present):
-    schema_hint = ", ".join(FIELD_SCHEMA)
-    return (
-        "Extract the following fields from this identity document image and return "
-        f"ONLY a JSON object with these keys: {schema_hint}. "
-        "If a field is not visible, use null. Do not include any other text."
-    )
 
 
 def load_dataset(data_dir: str) -> Dataset:
@@ -96,7 +84,7 @@ def main():
     dataset = load_dataset(args.data)
 
     def preprocess(example):
-        prompt = build_prompt(example["fields"])
+        prompt = build_prompt(FIELD_SCHEMA)
         target = json.dumps(example["fields"], ensure_ascii=False)
         messages = [
             {"role": "user", "content": [
