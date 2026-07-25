@@ -51,7 +51,10 @@ def load_image_safe(path: str):
 
 def load_dataset(data_dir: str) -> Dataset:
     """Expects data_dir/annotations.jsonl with {"image_path": ..., "fields": {...}}
-    produced by src/data/midv_loader.py"""
+    produced by src/data/midv_loader.py. We do NOT load/process images here --
+    only lightweight metadata goes into the Arrow-backed Dataset. Images are
+    loaded and run through the processor lazily, per-batch, inside the collator.
+    """
     records = []
     with open(os.path.join(data_dir, "annotations.jsonl")) as f:
         for line in f:
@@ -86,29 +89,67 @@ def get_lora_model():
 
 
 class VLMCollator:
-    """Pads variable-length input_ids/labels to the batch max length and
-    concatenates the vision tensors (pixel_values / image_grid_thw) that
-    Qwen2-VL's processor produces. The default Trainer collator can't do
-    this -- it assumes every example is already the same length.
+    """Builds a training batch from raw (image_path, fields) records.
+
+    Loads each image, runs the processor's chat template once per example
+    (so prompt/target lengths can differ), then pads input_ids/labels to the
+    batch max length and concatenates the vision tensors. Bad/unreadable
+    images are silently dropped from the batch (and skipped if that leaves
+    the batch empty is handled by returning whatever remains).
     """
 
-    def __init__(self, tokenizer):
-        self.pad_id = tokenizer.pad_token_id
+    def __init__(self, processor):
+        self.processor = processor
+        self.tokenizer = processor.tokenizer
+        self.pad_id = self.tokenizer.pad_token_id
         if self.pad_id is None:
-            self.pad_id = tokenizer.eos_token_id
+            self.pad_id = self.tokenizer.eos_token_id
+        self.prompt = build_prompt(FIELD_SCHEMA)
 
-    def __call__(self, features):
-        max_len = max(len(f["input_ids"]) for f in features)
+    def __call__(self, examples):
+        input_ids_list = []
+        labels_list = []
+        pixel_values_list = []
+        grid_thw_list = []
 
-        input_ids = torch.full((len(features), max_len), self.pad_id, dtype=torch.long)
-        labels = torch.full((len(features), max_len), -100, dtype=torch.long)
-        attention_mask = torch.zeros((len(features), max_len), dtype=torch.long)
+        for ex in examples:
+            image = load_image_safe(ex["image_path"])
+            if image is None:
+                continue  # drop bad rows at batch time instead of pre-filtering
 
-        for i, f in enumerate(features):
-            ids = torch.tensor(f["input_ids"], dtype=torch.long)
-            lbl = torch.tensor(f["labels"], dtype=torch.long)
+            target = json.dumps(ex["fields"], ensure_ascii=False)
+            messages = [
+                {"role": "user", "content": [
+                    {"type": "image", "image": image},
+                    {"type": "text", "text": self.prompt},
+                ]},
+                {"role": "assistant", "content": target},
+            ]
+            inputs = self.processor.apply_chat_template(
+                messages, tokenize=True, return_tensors="pt",
+                add_generation_prompt=False, return_dict=True,
+            )
+
+            ids = inputs["input_ids"][0]
+            input_ids_list.append(ids)
+            labels_list.append(ids.clone())
+            pixel_values_list.append(inputs["pixel_values"])
+            grid_thw_list.append(inputs["image_grid_thw"])
+
+        if not input_ids_list:
+            # Whole batch was unreadable images -- shouldn't normally happen,
+            # but avoid crashing the training loop if it does.
+            raise RuntimeError("All examples in this batch had unreadable images.")
+
+        max_len = max(x.shape[0] for x in input_ids_list)
+        batch_size = len(input_ids_list)
+
+        input_ids = torch.full((batch_size, max_len), self.pad_id, dtype=torch.long)
+        labels = torch.full((batch_size, max_len), -100, dtype=torch.long)
+        attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long)
+
+        for i, (ids, lbl) in enumerate(zip(input_ids_list, labels_list)):
             n = ids.shape[0]
-            # left content, right-padded
             input_ids[i, :n] = ids
             labels[i, :n] = lbl
             attention_mask[i, :n] = 1
@@ -117,20 +158,11 @@ class VLMCollator:
             "input_ids": input_ids,
             "labels": labels,
             "attention_mask": attention_mask,
+            # Qwen2-VL flattens patches across all images in the batch --
+            # concatenate rather than stack.
+            "pixel_values": torch.cat(pixel_values_list, dim=0),
+            "image_grid_thw": torch.cat(grid_thw_list, dim=0),
         }
-
-        # Qwen2-VL: pixel_values is (total_patches, dim) concatenated across
-        # all images in the batch; image_grid_thw is (num_images, 3). Neither
-        # has a per-example batch dim, so we concatenate rather than stack.
-        if "pixel_values" in features[0] and features[0]["pixel_values"] is not None:
-            batch["pixel_values"] = torch.cat(
-                [torch.tensor(f["pixel_values"], dtype=torch.float32) for f in features], dim=0
-            )
-        if "image_grid_thw" in features[0] and features[0]["image_grid_thw"] is not None:
-            batch["image_grid_thw"] = torch.cat(
-                [torch.tensor(f["image_grid_thw"], dtype=torch.long) for f in features], dim=0
-            )
-
         return batch
 
 
@@ -147,49 +179,17 @@ def main():
     model = get_lora_model()
     dataset = load_dataset(args.data)
 
-    def preprocess(example):
-        image = load_image_safe(example["image_path"])
-        if image is None:
-            return {"input_ids": None, "labels": None,
-                     "pixel_values": None, "image_grid_thw": None}
+    # Sanity check up front: report any unreadable images before training starts,
+    # so a bad file doesn't silently shrink batches mid-run without you knowing.
+    n_bad = 0
+    for ex in dataset:
+        if load_image_safe(ex["image_path"]) is None:
+            n_bad += 1
+    if n_bad:
+        print(f"Warning: {n_bad}/{len(dataset)} image(s) failed to load and will be "
+              f"skipped during training.")
 
-        prompt = build_prompt(FIELD_SCHEMA)
-        target = json.dumps(example["fields"], ensure_ascii=False)
-        messages = [
-            {"role": "user", "content": [
-                {"type": "image", "image": image},
-                {"type": "text", "text": prompt},
-            ]},
-            {"role": "assistant", "content": target},
-        ]
-        inputs = processor.apply_chat_template(
-            messages, tokenize=True, return_tensors="pt", add_generation_prompt=False,
-            return_dict=True,
-        )
-
-        # inputs is a BatchFeature of tensors with a leading batch dim of 1
-        # (since we built one conversation). Datasets/Arrow can only store
-        # plain python lists, so squeeze the batch dim and convert to lists;
-        # the collator above turns them back into tensors per-batch.
-        input_ids = inputs["input_ids"][0].tolist()
-        result = {
-            "input_ids": input_ids,
-            "labels": input_ids,  # causal LM: predict the same sequence shifted internally
-            "pixel_values": inputs["pixel_values"].tolist() if "pixel_values" in inputs else None,
-            "image_grid_thw": inputs["image_grid_thw"].tolist() if "image_grid_thw" in inputs else None,
-        }
-        return result
-
-    tokenized = dataset.map(preprocess, remove_columns=dataset.column_names)
-
-    n_before = len(tokenized)
-    tokenized = tokenized.filter(lambda x: x["input_ids"] is not None)
-    n_after = len(tokenized)
-    if n_after < n_before:
-        print(f"Dropped {n_before - n_after} example(s) with unreadable images "
-              f"({n_after}/{n_before} remaining).")
-
-    collator = VLMCollator(processor.tokenizer)
+    collator = VLMCollator(processor)
 
     training_args = TrainingArguments(
         output_dir=args.output,
@@ -202,12 +202,13 @@ def main():
         logging_steps=10,
         save_strategy="epoch",
         report_to="none",
+        remove_unused_columns=False,  # keep image_path/fields; our collator needs raw fields
     )
 
     trainer = Trainer(
         model=model,
         args=training_args,
-        train_dataset=tokenized,
+        train_dataset=dataset,       # raw dataset -- no .map() preprocessing needed
         data_collator=collator,
     )
     trainer.train()
