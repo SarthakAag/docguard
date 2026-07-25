@@ -38,17 +38,11 @@ MODEL_ID = "Qwen/Qwen2-VL-2B-Instruct"
 
 
 def load_image_safe(path: str):
-    """Load and normalize an image to RGB, or return None if unreadable/unsupported.
-
-    We load images ourselves with PIL instead of letting `apply_chat_template`
-    fetch/decode them internally -- torchvision's decoder only supports
-    jpeg/png/webp/gif, and a single bad file (corrupt, wrong format, bad path)
-    would otherwise crash the entire dataset.map() call.
-    """
+    """Load and normalize an image to RGB, or return None if unreadable/unsupported."""
     try:
         im = Image.open(path)
         im = im.convert("RGB")
-        im.load()  # force full decode now so we catch truncated/corrupt files here
+        im.load()
         return im
     except Exception as e:
         print(f"Skipping bad image {path!r}: {e}")
@@ -77,9 +71,6 @@ def get_lora_model():
     )
     model = prepare_model_for_kbit_training(model)
 
-    # Target the attention + MLP projections -- standard LoRA target set for
-    # Qwen2-VL's language backbone. Vision tower stays frozen: we're teaching the
-    # model *output format and field semantics*, not new visual features.
     lora_config = LoraConfig(
         r=16,
         lora_alpha=32,
@@ -92,6 +83,55 @@ def get_lora_model():
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
     return model
+
+
+class VLMCollator:
+    """Pads variable-length input_ids/labels to the batch max length and
+    concatenates the vision tensors (pixel_values / image_grid_thw) that
+    Qwen2-VL's processor produces. The default Trainer collator can't do
+    this -- it assumes every example is already the same length.
+    """
+
+    def __init__(self, tokenizer):
+        self.pad_id = tokenizer.pad_token_id
+        if self.pad_id is None:
+            self.pad_id = tokenizer.eos_token_id
+
+    def __call__(self, features):
+        max_len = max(len(f["input_ids"]) for f in features)
+
+        input_ids = torch.full((len(features), max_len), self.pad_id, dtype=torch.long)
+        labels = torch.full((len(features), max_len), -100, dtype=torch.long)
+        attention_mask = torch.zeros((len(features), max_len), dtype=torch.long)
+
+        for i, f in enumerate(features):
+            ids = torch.tensor(f["input_ids"], dtype=torch.long)
+            lbl = torch.tensor(f["labels"], dtype=torch.long)
+            n = ids.shape[0]
+            # left content, right-padded
+            input_ids[i, :n] = ids
+            labels[i, :n] = lbl
+            attention_mask[i, :n] = 1
+
+        batch = {
+            "input_ids": input_ids,
+            "labels": labels,
+            "attention_mask": attention_mask,
+        }
+
+        # Qwen2-VL: pixel_values is (total_patches, dim) concatenated across
+        # all images in the batch; image_grid_thw is (num_images, 3). Neither
+        # has a per-example batch dim, so we concatenate rather than stack.
+        if "pixel_values" in features[0] and features[0]["pixel_values"] is not None:
+            batch["pixel_values"] = torch.cat(
+                [torch.tensor(f["pixel_values"], dtype=torch.float32) for f in features], dim=0
+            )
+        if "image_grid_thw" in features[0] and features[0]["image_grid_thw"] is not None:
+            batch["image_grid_thw"] = torch.cat(
+                [torch.tensor(f["image_grid_thw"], dtype=torch.long) for f in features], dim=0
+            )
+
+        return batch
 
 
 def main():
@@ -110,9 +150,8 @@ def main():
     def preprocess(example):
         image = load_image_safe(example["image_path"])
         if image is None:
-            # Sentinel dict -- Dataset.map can't drop rows mid-map, so we mark
-            # this row as bad and filter it out afterward.
-            return {"input_ids": None, "labels": None}
+            return {"input_ids": None, "labels": None,
+                     "pixel_values": None, "image_grid_thw": None}
 
         prompt = build_prompt(FIELD_SCHEMA)
         target = json.dumps(example["fields"], ensure_ascii=False)
@@ -124,9 +163,22 @@ def main():
             {"role": "assistant", "content": target},
         ]
         inputs = processor.apply_chat_template(
-            messages, tokenize=True, return_tensors="pt", add_generation_prompt=False
+            messages, tokenize=True, return_tensors="pt", add_generation_prompt=False,
+            return_dict=True,
         )
-        return {"input_ids": inputs[0], "labels": inputs[0].clone()}
+
+        # inputs is a BatchFeature of tensors with a leading batch dim of 1
+        # (since we built one conversation). Datasets/Arrow can only store
+        # plain python lists, so squeeze the batch dim and convert to lists;
+        # the collator above turns them back into tensors per-batch.
+        input_ids = inputs["input_ids"][0].tolist()
+        result = {
+            "input_ids": input_ids,
+            "labels": input_ids,  # causal LM: predict the same sequence shifted internally
+            "pixel_values": inputs["pixel_values"].tolist() if "pixel_values" in inputs else None,
+            "image_grid_thw": inputs["image_grid_thw"].tolist() if "image_grid_thw" in inputs else None,
+        }
+        return result
 
     tokenized = dataset.map(preprocess, remove_columns=dataset.column_names)
 
@@ -137,6 +189,8 @@ def main():
         print(f"Dropped {n_before - n_after} example(s) with unreadable images "
               f"({n_after}/{n_before} remaining).")
 
+    collator = VLMCollator(processor.tokenizer)
+
     training_args = TrainingArguments(
         output_dir=args.output,
         per_device_train_batch_size=args.batch_size,
@@ -144,14 +198,18 @@ def main():
         num_train_epochs=args.epochs,
         learning_rate=args.lr,
         bf16=True,
-        gradient_checkpointing=True,   # trade compute for VRAM -- needed at this model
-                                         # size + 4-bit base on a single consumer GPU
+        gradient_checkpointing=True,
         logging_steps=10,
         save_strategy="epoch",
         report_to="none",
     )
 
-    trainer = Trainer(model=model, args=training_args, train_dataset=tokenized)
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=tokenized,
+        data_collator=collator,
+    )
     trainer.train()
     model.save_pretrained(args.output)
     processor.save_pretrained(args.output)
