@@ -28,7 +28,31 @@ from transformers import (
 
 from src.schema import FIELD_SCHEMA, build_prompt
 
+from PIL import Image
+
+# Uncomment if your dataset contains HEIC/AVIF images (e.g. raw iPhone photos):
+# from pillow_heif import register_heif_opener
+# register_heif_opener()
+
 MODEL_ID = "Qwen/Qwen2-VL-2B-Instruct"
+
+
+def load_image_safe(path: str):
+    """Load and normalize an image to RGB, or return None if unreadable/unsupported.
+
+    We load images ourselves with PIL instead of letting `apply_chat_template`
+    fetch/decode them internally -- torchvision's decoder only supports
+    jpeg/png/webp/gif, and a single bad file (corrupt, wrong format, bad path)
+    would otherwise crash the entire dataset.map() call.
+    """
+    try:
+        im = Image.open(path)
+        im = im.convert("RGB")
+        im.load()  # force full decode now so we catch truncated/corrupt files here
+        return im
+    except Exception as e:
+        print(f"Skipping bad image {path!r}: {e}")
+        return None
 
 
 def load_dataset(data_dir: str) -> Dataset:
@@ -84,11 +108,17 @@ def main():
     dataset = load_dataset(args.data)
 
     def preprocess(example):
+        image = load_image_safe(example["image_path"])
+        if image is None:
+            # Sentinel dict -- Dataset.map can't drop rows mid-map, so we mark
+            # this row as bad and filter it out afterward.
+            return {"input_ids": None, "labels": None}
+
         prompt = build_prompt(FIELD_SCHEMA)
         target = json.dumps(example["fields"], ensure_ascii=False)
         messages = [
             {"role": "user", "content": [
-                {"type": "image", "image": example["image_path"]},
+                {"type": "image", "image": image},
                 {"type": "text", "text": prompt},
             ]},
             {"role": "assistant", "content": target},
@@ -99,6 +129,13 @@ def main():
         return {"input_ids": inputs[0], "labels": inputs[0].clone()}
 
     tokenized = dataset.map(preprocess, remove_columns=dataset.column_names)
+
+    n_before = len(tokenized)
+    tokenized = tokenized.filter(lambda x: x["input_ids"] is not None)
+    n_after = len(tokenized)
+    if n_after < n_before:
+        print(f"Dropped {n_before - n_after} example(s) with unreadable images "
+              f"({n_after}/{n_before} remaining).")
 
     training_args = TrainingArguments(
         output_dir=args.output,
